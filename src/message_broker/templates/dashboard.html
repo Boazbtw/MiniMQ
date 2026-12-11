@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MiniMQ — Async TCP Message Broker</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
+    .wrap { max-width: 1100px; margin: 0 auto; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin: 1rem 0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1rem; }
+    h1, h2, h3 { margin-top: 0; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 0.5rem 0.85rem; cursor: pointer; font-weight: 600; }
+    button.urgent { background: #dc2626; }
+    button.warn { background: #d97706; }
+    button.sec { background: #475569; }
+    input { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 0.45rem 0.65rem; }
+    .stat { font-size: 1.8rem; font-weight: 700; color: #38bdf8; }
+    .item { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 0.6rem; margin-bottom: 0.5rem; font-size: 0.9rem; }
+    .muted { color: #94a3b8; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>MiniMQ — Async TCP Message Broker</h1>
+  <p class="muted">FastAPI Producer Gateway &rarr; Asyncio TCP Socket Broker (FIFO / Min-Heap + SQLite + DLQ) &rarr; Idempotent Workers</p>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Producer — Submit Tasks</h3>
+      <div class="btn-row">
+        <button onclick="placeOrder()">Place E-Commerce Order (4 tasks)</button>
+        <button onclick="sendTask('send_email', 2)">Send email</button>
+        <button onclick="sendTask('generate_invoice', 2)">Generate invoice</button>
+        <button onclick="sendTask('process_image', 2)">Process image</button>
+        <button class="urgent" onclick="sendTask('urgent_notification', 0)">Urgent notification</button>
+      </div>
+      <div id="order-feedback" class="muted"></div>
+    </div>
+
+    <div class="card">
+      <h3>Consumer / Worker</h3>
+      <div class="btn-row">
+        <button onclick="stepWorker()">Process next task</button>
+        <button class="warn" onclick="simulateFailure()">Simulate failure</button>
+        <button class="sec" onclick="replayDlq()">Replay DLQ</button>
+        <button class="sec" onclick="resetBroker()">Reset</button>
+      </div>
+      <div id="worker-feedback" class="muted">Click "Process next task" or run worker.py over TCP.</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="muted">Pending</div><div class="stat" id="s-pending">0</div></div>
+    <div class="card"><div class="muted">In-Flight / Retry</div><div class="stat" id="s-inflight">0</div></div>
+    <div class="card"><div class="muted">Completed (ACK)</div><div class="stat" id="s-completed">0</div></div>
+    <div class="card"><div class="muted">Dead-Letter Queue</div><div class="stat" id="s-dlq">0</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Message Queue (Next Dispatch Order)</h3>
+      <input id="search-box" placeholder="Search pending/tracked..." oninput="refresh()" style="width: 92%; margin-bottom: 0.75rem;">
+      <div id="queue-list"></div>
+    </div>
+    <div class="card">
+      <h3>Dead-Letter Queue (DLQ)</h3>
+      <div id="dlq-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+async function placeOrder() {
+  const res = await fetch('/orders', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({customer_email: 'buyer@shop.test', item_sku: 'SKU-42', quantity: 1})
+  });
+  const data = await res.json();
+  document.getElementById('order-feedback').textContent =
+    `Order ${data.order_id} accepted in ${data.enqueue_ms} ms (${data.enqueued_tasks.length} async tasks queued)`;
+  await refresh();
+}
+async function sendTask(task_type, priority, extra = {}) {
+  const res = await fetch('/tasks', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({task_type, priority, payload: extra})
+  });
+  if (!res.ok) {
+    const err = await res.json();
+    alert(err.detail || 'Error submitting task');
+  }
+  await refresh();
+}
+async function simulateFailure() {
+  await sendTask('send_email', 1, {simulate_failure: true});
+}
+async function stepWorker() {
+  const res = await fetch('/worker/step', {method: 'POST'});
+  const data = await res.json();
+  document.getElementById('worker-feedback').textContent = JSON.stringify(data);
+  await refresh();
+}
+async function replayDlq() {
+  await fetch('/dlq/replay', {method: 'POST'});
+  await refresh();
+}
+async function resetBroker() {
+  await fetch('/reset', {method: 'POST'});
+  await refresh();
+}
+async function refresh() {
+  const q = encodeURIComponent(document.getElementById('search-box').value || '');
+  const [statsRes, msgsRes, dlqRes] = await Promise.all([
+    fetch('/stats'),
+    fetch('/messages?q=' + q),
+    fetch('/dlq')
+  ]);
+  const stats = await statsRes.json();
+  const msgs = await msgsRes.json();
+  const dlq = await dlqRes.json();
+  document.getElementById('s-pending').textContent = stats.pending;
+  document.getElementById('s-inflight').textContent = stats.in_flight + stats.retry_wait;
+  document.getElementById('s-completed').textContent = stats.completed;
+  document.getElementById('s-dlq').textContent = stats.dlq;
+
+  document.getElementById('queue-list').innerHTML = msgs.slice(0, 12).map(m =>
+    `<div class="item"><b>${m.task_type}</b> [${m.priority_name}] &mdash; ${m.status} <span class="muted">(${m.id}, attempts=${m.attempts}/${m.max_retries})</span></div>`
+  ).join('') || '<div class="muted">Queue is empty</div>';
+
+  document.getElementById('dlq-list').innerHTML = dlq.map(m =>
+    `<div class="item"><b>${m.task_type}</b> (${m.id}) &mdash; ${m.last_error || 'failed'}</div>`
+  ).join('') || '<div class="muted">No dead-letter messages</div>';
+}
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>
